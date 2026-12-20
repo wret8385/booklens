@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#101827">
+<title>BookLens Live</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:#101827;color:#f8fafc}
+header{padding:14px 16px;display:flex;justify-content:space-between;align-items:center;background:#111c2e;position:sticky;top:0;z-index:5}
+h1{font-size:19px;margin:0}small{color:#aab7ca}.pill{font-size:12px;border-radius:20px;padding:5px 9px;background:#183c32;color:#86efac}
+main{max-width:760px;margin:auto;padding:12px}
+.stage{position:relative;background:#05080d;border-radius:16px;overflow:hidden;min-height:300px}
+video{width:100%;display:block;max-height:68vh;object-fit:contain}
+#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.empty{padding:65px 18px;text-align:center;color:#aab7ca}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+button,select,input{border:0;border-radius:11px;padding:12px 14px;font:inherit}
+button{background:#2563eb;color:white;font-weight:650}button.secondary{background:#263449}button:disabled{opacity:.45}
+.settings{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;color:#cbd5e1;font-size:14px}
+input{width:82px;background:#263449;color:white}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}
+.stat{background:#1b293d;border-radius:12px;padding:12px}.stat strong{display:block;font-size:20px}
+#results{display:grid;gap:8px}.book{background:#1b293d;border:1px solid #334155;border-radius:12px;padding:12px;display:flex;justify-content:space-between;gap:12px}
+.book.high{border-color:#ef4444}.price{font-weight:800;color:#e2e8f0;white-space:nowrap}.high .price{color:#ff5b63}
+.note{font-size:12px;color:#aab7ca;line-height:1.5;margin:12px 2px}
+#status{font-size:13px;color:#cbd5e1;min-height:20px}
+</style>
+</head>
+<body>
+<header><div><h1>📚 BookLens Live</h1><small>Live book finder</small></div><span class="pill" id="state">CAMERA OFF</span></header>
+<main>
+ <div class="stage">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div class="empty" id="empty">Start the camera and point it at book covers or ISBN barcodes.</div>
+ </div>
+ <div class="controls">
+  <button id="start">Start camera</button>
+  <button class="secondary" id="stop" disabled>Stop</button>
+  <button class="secondary" id="scan" disabled>Scan now</button>
+ </div>
+ <div class="settings">
+  <label for="threshold">Red-label threshold ($)</label>
+  <input id="threshold" type="number" min="1" value="25">
+  <label><input id="auto" type="checkbox" checked style="width:auto"> Auto scan every 2 sec</label>
+ </div>
+ <div id="status">Ready. Allow camera access when Safari asks.</div>
+ <div class="stats">
+  <div class="stat"><small>Books matched</small><strong id="count">0</strong></div>
+  <div class="stat"><small>Retail total*</small><strong id="total">$0.00</strong></div>
+  <div class="stat"><small>High value</small><strong id="high">0</strong></div>
+ </div>
+ <h3>Detected books</h3>
+ <div id="results"><small>No matches yet.</small></div>
+ <p class="note">*Price source: Google Books listed retail price when supplied. This is NOT a used-market valuation or a guaranteed resale price. Many books have no listed price. OCR can misread covers, and this first version may merge or miss books when covers overlap. It does not identify every object in a crowded shelf.</p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+const video=document.querySelector('#video'), canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
+const overlay=document.querySelector('#overlay'), octx=overlay.getContext('2d');
+const $=s=>document.querySelector(s);
+let stream=null, timer=null, busy=false, worker=null, books=new Map(), lastScan=0;
+const money=n=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n);
+function status(s){$('#status').textContent=s}
+function resizeOverlay(){const r=video.getBoundingClientRect();overlay.width=Math.max(1,Math.round(r.width*devicePixelRatio));overlay.height=Math.max(1,Math.round(r.height*devicePixelRatio));octx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0)}
+function clean(s){return s.replace(/[^a-z0-9 :,'&-]/gi,' ').replace(/\s+/g,' ').trim()}
+function candidateLines(words){
+ const groups=new Map();
+ for(const w of words){if(w.confidence<35)continue;const key=[w.block_num,w.par_num,w.line_num].join('-');if(!groups.has(key))groups.set(key,[]);groups.get(key).push(w)}
+ return [...groups.values()].map(ws=>({text:clean(ws.map(w=>w.text).join(' ')),box:{x0:Math.min(...ws.map(w=>w.bbox.x0)),y0:Math.min(...ws.map(w=>w.bbox.y0)),x1:Math.max(...ws.map(w=>w.bbox.x1)),y1:Math.max(...ws.map(w=>w.bbox.y1))}})).filter(x=>x.text.length>=4);
+}
+async function lookup(query){
+ const url='https://www.googleapis.com/books/v1/volumes?q='+encodeURIComponent(query)+'&maxResults=3';
+ try{
+  const data=await (await fetch(url)).json(); if(!data.items)return null;
+  const item=data.items[0], v=item.volumeInfo||{}, sale=item.saleInfo||{};
+  const price=sale.listPrice?.amount ?? sale.retailPrice?.amount ?? null;
+  return {id:item.id,title:v.title||query,authors:(v.authors||[]).join(', '),isbn:(v.industryIdentifiers||[]).map(x=>x.identifier).join(' / '),price,link:v.infoLink||''};
+ }catch(e){return null}
+}
+function render(){
+ const arr=[...books.values()], threshold=Number($('#threshold').value)||25;
+ $('#count').textContent=arr.length;$('#high').textContent=arr.filter(b=>b.price!==null&&b.price>=threshold).length;
+ $('#total').textContent=money(arr.reduce((s,b)=>s+(b.price||0),0));
+ $('#results').innerHTML=arr.length?arr.map(b=>`<div class="book ${b.price!==null&&b.price>=threshold?'high':''}"><div><strong>${escapeHtml(b.title)}</strong><br><small>${escapeHtml(b.authors||b.isbn||'Book match')}</small></div><div class="price">${b.price===null?'No price':money(b.price)}</div></div>`).join(''):'<small>No matches yet.</small>';
+}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function drawBoxes(lines,scaleX,scaleY){
+ const threshold=Number($('#threshold').value)||25;const r=video.getBoundingClientRect();octx.clearRect(0,0,r.width,r.height);
+ for(const line of lines){const match=[...books.values()].find(b=>b.source===line.text);if(!match)continue;
+ const high=match.price!==null&&match.price>=threshold;const x=line.box.x0*scaleX,y=line.box.y0*scaleY,w=(line.box.x1-line.box.x0)*scaleX,h=(line.box.y1-line.box.y0)*scaleY;
+ octx.strokeStyle=high?'#ff3038':'#e5e7eb';octx.lineWidth=2;octx.strokeRect(x,y,w,h);
+ const label=match.price===null?match.title:match.title+' · '+money(match.price);
+ octx.font='bold 12px system-ui';const tw=Math.min(r.width-8,octx.measureText(label).width+12);
+ octx.fillStyle=high?'rgba(185,28,28,.92)':'rgba(15,23,42,.88)';octx.fillRect(x,Math.max(0,y-22),tw,21);
+ octx.fillStyle='#fff';octx.fillText(label,x+6,Math.max(15,y-7),tw-8);
+ }
+}
+async function scan(){
+ if(!stream||busy||video.readyState<2)return;busy=true;status('Reading visible cover text…');
+ try{
+  canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0);
+  if(!worker)worker=await Tesseract.createWorker('eng');
+  const result=await worker.recognize(canvas);const lines=candidateLines(result.data.words||[]);
+  const sx=video.clientWidth/canvas.width,sy=video.clientHeight/canvas.height;
+  const selected=lines.filter(x=>x.text.length>=5).slice(0,18);
+  for(const line of selected){
+   if([...books.values()].some(b=>b.source===line.text))continue;
+   const found=await lookup(line.text);
+   if(found){
+    const key=found.id;
+    if(!books.has(key))books.set(key,{...found,source:line.text});
+   }
+  }
+  drawBoxes(selected,sx,sy);render();lastScan=Date.now();
+  status(`Scanned ${selected.length} text regions · ${books.size} book matches`);
+ }catch(e){status('Scan issue: '+e.message)}finally{busy=false}
+}
+async function start(){
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+  video.srcObject=stream;await video.play();$('#empty').style.display='none';$('#start').disabled=true;$('#stop').disabled=false;$('#scan').disabled=false;$('#state').textContent='LIVE';resizeOverlay();
+  if($('#auto').checked)timer=setInterval(()=>{if($('#auto').checked)scan()},2000);status('Camera live. Scanning every 2 seconds.');
+ }catch(e){status('Camera unavailable: '+e.message+'. Open this page over HTTPS in Safari and allow camera access.')}
+}
+function stop(){if(timer)clearInterval(timer);timer=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;octx.clearRect(0,0,overlay.width,overlay.height);$('#start').disabled=false;$('#stop').disabled=true;$('#scan').disabled=true;$('#state').textContent='CAMERA OFF';$('#empty').style.display='block';status('Camera stopped.')}
+$('#start').onclick=start;$('#stop').onclick=stop;$('#scan').onclick=scan;
+$('#auto').onchange=()=>{if(stream){if(timer)clearInterval(timer);timer=$('#auto').checked?setInterval(scan,2000):null}};
+$('#threshold').onchange=()=>{render();if(stream)scan()};
+window.addEventListener('resize',resizeOverlay);
+</script>
+</body></html>
